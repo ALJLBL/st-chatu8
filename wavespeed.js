@@ -4,6 +4,9 @@ const terminalErrors = new Set(["failed", "cancelled", "canceled", "timeout", "d
 
 export const waveSpeedDefaults = {
   wavespeedModel: "wavespeed-ai/z-image/turbo",
+  wavespeedEditModel: "",
+  wavespeedEditField: "auto",
+  wavespeedEditExtra: "",
   wavespeedWidth: "1024",
   wavespeedHeight: "1024",
   wavespeedSendSize: "true",
@@ -14,29 +17,92 @@ export const waveSpeedDefaults = {
   wavespeedTimeout: "300"
 };
 
+const validModel = /^[\w-][\w.-]*(\/[\w-][\w.-]*)+$/;
+const referenceFields = ["images", "image", "input_image", "input_images", "reference_image", "reference_images", "image_url", "image_urls"];
+
+export function modelPath(value) {
+  const path = (value || "").trim();
+  return path.startsWith(api) ? path.slice(api.length) : path;
+}
+
+// WaveSpeed exposes the OpenAPI request schema alongside each model ID.
+export function classifyWaveSpeedModels(data) {
+  const models = Array.isArray(data) ? data : data?.models;
+  if (!Array.isArray(models)) throw new Error("无法识别 WaveSpeed 模型目录");
+  const generation = new Map();
+  const editing = new Map();
+  for (const entry of models) {
+    const id = entry?.model_id;
+    if (typeof id !== "string" || !validModel.test(id)) continue;
+    const type = String(entry.type || "").toLowerCase().replaceAll("_", "-");
+    const schema = entry.api_schema?.api_schemas?.[0]?.request_schema;
+    const props = schema?.properties;
+    const required = Array.isArray(schema?.required) ? schema.required : [];
+    if (/video|audio|speech|3d|to-text/.test(type) || (!type && /video|audio|speech|3d/.test(id))) continue;
+    const known = props && Object.keys(props).length > 0;
+    if (known && !props.prompt) continue;
+    const field = referenceFields.find(key => props?.[key] && required.includes(key))
+      || referenceFields.find(key => props?.[key]);
+    const editType = /image-to-image|image-edit|image2image|img2img|inpaint/.test(type);
+    const textType = /text-to-image|text2image|txt2img/.test(type);
+    if (!editType && !textType && type && !type.includes("image")) continue;
+    const info = { id, name: entry.name || id, size: known ? !!props.size : undefined };
+    if (field || (!known && (editType || /[/-]edit($|[/-])/.test(id)))) {
+      const array = props?.[field]?.type === "array" || (!props?.[field]?.type && field?.endsWith("s"));
+      editing.set(id, { ...info, field, array });
+    }
+    const genericImage = !field && !editing.has(id) && (known || type === "image");
+    if (!editType && !required.includes(field) && (textType || genericImage)) {
+      generation.set(id, info);
+    }
+  }
+  if (!generation.size && !editing.size) throw new Error("未检测到可用图像模型，请检查接口或手填模型路径");
+  return { generation, editing };
+}
+
+export async function fetchWaveSpeedModels(key, signal, proxyHeaders) {
+  const { query } = waveSpeedClient(key, signal, proxyHeaders);
+  return classifyWaveSpeedModels(await query("models"));
+}
+
 export function buildWaveSpeedRequest(settings, request, expandPrompt) {
-  const model = settings.wavespeedModel.trim().replace(/^https:\/\/api\.wavespeed\.ai\/api\/v3\//, "");
-  if (!/^[\w-][\w.-]*(\/[\w-][\w.-]*)+$/.test(model)) {
-    throw new Error("请填写 WaveSpeed 模型路径，例如 wavespeed-ai/z-image/turbo");
+  const edit = !!request.retouchImage || request.change?.includes("{修图}");
+  const model = modelPath(edit ? settings.wavespeedEditModel : settings.wavespeedModel);
+  if (request.isVideo || request.videoImage || /\{(视频|ComfyUI局部重绘)\}/.test(request.change)) {
+    throw new Error("WaveSpeed 当前模式仅支持文生图和修图");
   }
-  if (request.isVideo || request.retouchImage || request.videoImage || /\{(视频|修图|ComfyUI局部重绘)\}/.test(request.change)) {
-    throw new Error("WaveSpeed 当前模式仅支持文生图");
-  }
-  let text = request.change?.trim() || request.prompt?.trim() || "";
-  const size = text.match(/[,，]?\s*(\d{2,5})[xX×](\d{2,5})\s*$/);
+  if (edit && !model) throw new Error("请先在 WaveSpeed 设置中选择修图模型");
+  if (!validModel.test(model)) throw new Error("请填写有效的 WaveSpeed 模型路径");
+  const info = edit ? settings.wavespeedEditModelInfo : settings.wavespeedModelInfo;
+  const matched = info?.id === model ? info : null;
+  let text = edit ? request.retouchPrompt?.trim() : request.change?.trim() || request.prompt?.trim() || "";
+  if (!text) throw new Error(edit ? "请输入修图指令" : "请输入生图提示词");
+  const size = !edit && text.match(/[,，]?\s*(\d{2,5})[xX×](\d{2,5})\s*$/);
   if (size) text = text.slice(0, size.index).trim();
   if (!text) throw new Error("请输入生图提示词");
   const prompt = [settings.wavespeedPrefix, expandPrompt(text), settings.wavespeedSuffix]
     .map(part => part?.trim()).filter(Boolean).join(" ");
   let extra;
   try {
-    extra = JSON.parse(settings.wavespeedExtra.trim() || "{}");
+    const raw = edit ? settings.wavespeedEditExtra : settings.wavespeedExtra;
+    extra = JSON.parse(raw?.trim() || "{}");
     if (!extra || typeof extra !== "object" || Array.isArray(extra)) throw new Error();
   } catch {
     throw new Error("WaveSpeed 附加参数必须是有效的 JSON 对象");
   }
   const body = { ...extra, prompt };
-  if (String(settings.wavespeedSendSize) === "true") {
+  if (edit) {
+    const source = request.retouchImage;
+    if (!source) throw new Error("修图需要一张参考图");
+    if (!/^(https:\/\/|data:image\/[\w.+-]+;base64,)/i.test(source)) throw new Error("参考图须为 HTTPS 地址或图片数据");
+    const override = settings.wavespeedEditField;
+    const auto = !override || override === "auto";
+    const field = auto ? matched?.field || "images" : override;
+    if (!referenceFields.includes(field)) throw new Error("无法识别修图模型的参考图参数");
+    const array = auto && matched?.field ? matched.array : field.endsWith("s");
+    body[field] = array ? [source] : source;
+  }
+  if (!edit && matched?.size !== false && String(settings.wavespeedSendSize) === "true") {
     const auto = String(settings.aiAutonomousResolution) === "false" ? null : size;
     const width = Number(request.width || auto?.[1] || settings.wavespeedWidth);
     const height = Number(request.height || auto?.[2] || settings.wavespeedHeight);
@@ -61,7 +127,7 @@ function waitForPoll(signal) {
   });
 }
 
-export async function runWaveSpeed({ model, body }, key, signal, proxyHeaders) {
+function waveSpeedClient(key, signal, proxyHeaders) {
   if (!key) throw new Error("请在 WaveSpeed 设置中填写 API Key");
   async function send(url, options) {
     const target = proxyHeaders ? "/proxy/" + encodeURIComponent(url) : url;
@@ -69,6 +135,7 @@ export async function runWaveSpeed({ model, body }, key, signal, proxyHeaders) {
       return await fetch(target, { ...options, signal, cache: "no-store", redirect: "error" });
     } catch (error) {
       signal.throwIfAborted();
+      if (url === api + "models") throw new Error("模型检测失败，请检查网络或酒馆代理");
       throw new Error("WaveSpeed 网络请求失败，请检查网络或跨域代理。重新提交前请检查任务记录。", { cause: error });
     }
   }
@@ -89,6 +156,11 @@ export async function runWaveSpeed({ model, body }, key, signal, proxyHeaders) {
     return data;
   }
 
+  return { query, send };
+}
+
+export async function runWaveSpeed({ model, body }, key, signal, proxyHeaders) {
+  const { query, send } = waveSpeedClient(key, signal, proxyHeaders);
   // A retried POST can create a second billable prediction.
   let data = await query(model, body);
   const id = data.id;

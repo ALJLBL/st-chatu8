@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildWaveSpeedRequest, runWaveSpeed, waveSpeedDefaults } from "../wavespeed.js";
+import { buildWaveSpeedRequest, classifyWaveSpeedModels, fetchWaveSpeedModels, runWaveSpeed, waveSpeedDefaults } from "../wavespeed.js";
 
 const request = { prompt: "雨后山林，1216x832" };
 const build = (options = {}, overrides = {}) => buildWaveSpeedRequest(
@@ -67,4 +67,68 @@ test("terminal errors and missing outputs never resubmit", async t => {
     await assert.rejects(runWaveSpeed(build(), key, signal), message);
   }
   assert.equal(fetchMock.mock.callCount(), 4);
+});
+
+function model(model_id, type, properties, required = []) {
+  return { model_id, type, api_schema: { api_schemas: [{ request_schema: { properties, required } }] } };
+}
+
+const catalog = [
+  model("bytedance/seedream-v5.5", "text-to-image", { prompt: {}, resolution: {} }),
+  model("bytedance/seedream-v5.5/edit", "image-to-image", { prompt: {}, images: { type: "array" } }, ["images"]),
+  model("example/retouch", "image-to-image", { prompt: {}, image: { type: "string" } }),
+  model("example/video", "image-to-video", { prompt: {}, image: {} }),
+  model("example/upscale", "image-to-image", { image: {} }),
+  model("example/both", "text-to-image", { prompt: {}, reference_images: { type: "array" } })
+];
+
+test("model detection uses authenticated GET and distinguishes reference inputs from video", async t => {
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://api.wavespeed.ai/api/v3/models");
+    assert.equal(options.method, "GET");
+    assert.equal(options.headers.Authorization, "Bearer " + key);
+    return Response.json({ code: 200, data: catalog });
+  });
+  const { generation, editing } = await fetchWaveSpeedModels(key, signal);
+  assert.deepEqual([...generation.keys()], ["bytedance/seedream-v5.5", "example/both"]);
+  assert.deepEqual([...editing.keys()], ["bytedance/seedream-v5.5/edit", "example/retouch", "example/both"]);
+  const info = generation.get("bytedance/seedream-v5.5");
+  assert.deepEqual(build({ wavespeedModel: info.id, wavespeedModelInfo: info }).body, { prompt: "雨后山林" });
+});
+
+test("catalog errors, empty results and unauthenticated detection", async t => {
+  assert.throws(() => classifyWaveSpeedModels([]), /未检测到/);
+  assert.throws(() => classifyWaveSpeedModels(null), /无法识别/);
+  const mock = t.mock.method(globalThis, "fetch", async () => Response.json({ code: 401, message: "invalid" }, { status: 401 }));
+  await assert.rejects(fetchWaveSpeedModels("", signal), /API Key/);
+  await assert.rejects(fetchWaveSpeedModels(key, signal), /401/);
+  assert.equal(mock.mock.callCount(), 1);
+});
+
+const reference = "data:image/png;base64,iVBORw0KGgo=";
+const edit = { change: "原图{修图}", retouchImage: reference, retouchPrompt: "改为冬日" };
+
+test("edits use the selected model, its input shape and independent parameters", () => {
+  const { editing } = classifyWaveSpeedModels(catalog);
+  for (const [id, info] of editing) {
+    const input = build({
+      wavespeedEditModel: "https://api.wavespeed.ai/api/v3/" + id,
+      wavespeedEditModelInfo: info,
+      wavespeedExtra: '{"seed":1}',
+      wavespeedEditExtra: '{"seed":2}'
+    }, edit);
+    assert.equal(input.model, id);
+    const field = id === "example/retouch" ? "image" : id === "example/both" ? "reference_images" : "images";
+    assert.deepEqual(input.body, { seed: 2, prompt: edit.retouchPrompt, [field]: field === "image" ? reference : [reference] });
+  }
+});
+
+test("manual editing fallback never silently submits text-only generation", () => {
+  const settings = { wavespeedEditModel: "unknown/edit" };
+  assert.deepEqual(build(settings, edit).body.images, [reference]);
+  assert.equal(build({ ...settings, wavespeedEditField: "image" }, edit).body.image, reference);
+  assert.throws(() => build({}, edit), /选择修图模型/);
+  assert.throws(() => build(settings, { ...edit, retouchImage: "" }), /参考图/);
+  assert.throws(() => build(settings, { ...edit, retouchPrompt: "" }), /指令/);
+  assert.deepEqual(build(settings).body, { prompt: "雨后山林", size: "1216*832" });
 });

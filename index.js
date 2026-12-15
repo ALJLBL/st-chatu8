@@ -16,7 +16,7 @@
  * 尊重原创，从你我做起。
  * ====================================================
  */
-import { buildWaveSpeedRequest, runWaveSpeed, waveSpeedDefaults } from "./wavespeed.js";
+import { buildWaveSpeedRequest, fetchWaveSpeedModels, modelPath as waveSpeedModelPath, runWaveSpeed, waveSpeedDefaults } from "./wavespeed.js";
 import { saveSettingsDebounced as saveSettingsDebounced2 } from "../../../../script.js";
 import { extension_settings } from "../../../extensions.js";
 import { saveSettingsDebounced as saveSettingsDebounced3 } from "../../../../script.js";
@@ -46241,12 +46241,16 @@ function showImageSizePopup(button, inputEl, onConfirm) {
     setTimeout(() => widthInput?.focus(), 100);
   });
 }
-function showBananaRetouchDialog(originalImgElement, originalButton) {
+function showRetouchDialog(originalImgElement, originalButton) {
+  if (!originalImgElement?.src) {
+    toastr.warning("请先生成或打开一张图片再修图");
+    return;
+  }
   const originalImageUrl = originalImgElement.src;
   let currentRetouchImage = originalImageUrl;
   const isMobile3 = isMobileDeviceDialog();
   const { backdrop, dialog, closeDialog } = createUnifiedDialog({
-    title: "Banana \u4FEE\u56FE",
+    title: extension_settings47[extensionName].mode === "wavespeed" ? "WaveSpeed 修图" : "Banana 修图",
     isMobile: isMobile3
   });
   const fileInput = document.createElement("input");
@@ -47449,19 +47453,19 @@ ${p1}`;
         transition: background-color 0.2s ease;
         white-space: nowrap;
     `;
-  const bananaRetouchItem = doc.createElement("button");
-  bananaRetouchItem.className = "st-chatu8-image-process-item";
-  bananaRetouchItem.innerHTML = "\u{1F34C} Banana\u4FEE\u56FE";
-  bananaRetouchItem.style.cssText = menuItemStyle;
-  bananaRetouchItem.onmouseenter = () => {
-    bananaRetouchItem.style.backgroundColor = "var(--st-chatu8-accent-secondary, #3a3a3a)";
+  const retouchItem = doc.createElement("button");
+  retouchItem.className = "st-chatu8-image-process-item";
+  retouchItem.textContent = extension_settings47[extensionName].mode === "wavespeed" ? "🌊 WaveSpeed 修图" : "🍌 Banana修图";
+  retouchItem.style.cssText = menuItemStyle;
+  retouchItem.onmouseenter = () => {
+    retouchItem.style.backgroundColor = "var(--st-chatu8-accent-secondary, #3a3a3a)";
   };
-  bananaRetouchItem.onmouseleave = () => {
-    bananaRetouchItem.style.backgroundColor = "transparent";
+  retouchItem.onmouseleave = () => {
+    retouchItem.style.backgroundColor = "transparent";
   };
-  bananaRetouchItem.onclick = () => {
+  retouchItem.onclick = () => {
     imageProcessMenu.style.display = "none";
-    showBananaRetouchDialog(img, button);
+    showRetouchDialog(img, button);
     closeDialog();
   };
   const gorkVideoItem = doc.createElement("button");
@@ -47658,7 +47662,7 @@ ${p1}`;
   menuImg2VideoItem.addEventListener("click", (e) => {
     e.preventDefault();
   });
-  imageProcessMenu.appendChild(bananaRetouchItem);
+  imageProcessMenu.appendChild(retouchItem);
   imageProcessMenu.appendChild(menuGrokVideoItem);
   imageProcessMenu.appendChild(menuImg2VideoItem);
   imageProcessMenu.appendChild(comfyuiInpaintItem);
@@ -52274,6 +52278,90 @@ function initWaveSpeedUI(modal) {
   key.on("input", function() {
     waveSpeedKeyStorage().setItem(waveSpeedKeyName, this.value.trim());
   });
+  const status = modal.find("#wavespeedCatalogStatus");
+  const proxy = modal.find("#wavespeedProxy");
+  let catalog;
+  let current;
+  let timer;
+  const pickers = [
+    { name: "wavespeedModel", group: "generation" },
+    { name: "wavespeedEditModel", group: "editing" }
+  ];
+  function syncPicker({ name, group }) {
+    const path = waveSpeedModelPath(modal.find("#" + name).val());
+    const info = catalog?.[group].get(path);
+    const select = modal.find("#" + name + "Select");
+    select.val(info ? path : "");
+    const settings = extension_settings[extensionName];
+    // Save only the selected model's input mapping, so editing works after a reload offline.
+    if (info && JSON.stringify(settings[name + "Info"]) !== JSON.stringify(info)) {
+      settings[name + "Info"] = info;
+      saveSettingsDebounced74();
+    }
+  }
+  function renderModels() {
+    for (const picker of pickers) {
+      const select = modal.find("#" + picker.name + "Select").empty();
+      select.append(new Option("选择模型或在下方手填路径", ""));
+      const items = Array.from(catalog?.[picker.group].values() || []);
+      for (const { id, name } of items.sort((a, b) => a.id.localeCompare(b.id))) {
+        select.append(new Option(name === id ? id : name + " · " + id, id));
+      }
+      syncPicker(picker);
+    }
+  }
+  for (const picker of pickers) {
+    const input = modal.find("#" + picker.name);
+    input.on("input change", () => syncPicker(picker));
+    modal.find("#" + picker.name + "Select").on("change", function() {
+      if (this.value) input.val(this.value).trigger("change");
+      else input.trigger("focus");
+    });
+  }
+  async function loadModels() {
+    clearTimeout(timer);
+    current?.abort();
+    const token = key.val().trim();
+    if (!token) {
+      status.text("请先填写 API Key");
+      return;
+    }
+    const controller = new AbortController();
+    current = controller;
+    const timeout = setTimeout(() => controller.abort(new Error("检测超时，请检查网络或代理")), 30000);
+    status.text("正在检测模型…");
+    try {
+      const headers = proxy.prop("checked") ? getContext().getRequestHeaders() : null;
+      const models = await fetchWaveSpeedModels(token, controller.signal, headers);
+      if (controller.signal.aborted) return;
+      catalog = models;
+      renderModels();
+      status.text(`文生图 ${catalog.generation.size} 个 · 修图 ${catalog.editing.size} 个`);
+    } catch (error) {
+      if (controller === current) status.text(controller.signal.reason?.message || error.message);
+    } finally {
+      clearTimeout(timeout);
+      if (controller === current) current = null;
+    }
+  }
+  function scheduleDetection() {
+    clearTimeout(timer);
+    current?.abort();
+    current = null;
+    catalog = null;
+    renderModels();
+    status.text(key.val().trim() ? "等待检测…" : "填写密钥后自动检测");
+    if (key.val().trim()) timer = setTimeout(loadModels, 700);
+  }
+  key.on("input", scheduleDetection);
+  proxy.on("change", scheduleDetection);
+  modal.find("#wavespeedRefresh").on("click", loadModels);
+  modal.find("#mode, .st-chatu8-nav-link[data-tab=wavespeed]").on("change click", function(event) {
+    if (this.id === "mode" && (event.type !== "change" || this.value !== "wavespeed")) return;
+    if (!catalog && !current && key.val().trim()) loadModels();
+  });
+  renderModels();
+  if (extension_settings[extensionName].mode === "wavespeed" && key.val().trim()) loadModels();
   modal.find("#wavespeedReveal").on("click", function() {
     const reveal = key.attr("type") === "password";
     key.attr("type", reveal ? "text" : "password");
@@ -52297,15 +52385,28 @@ async function waveSpeedGenerate(request) {
     const seconds = Number(settings.wavespeedTimeout);
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("超时时间应为 1 至 3600 秒");
     timeout = setTimeout(() => controller.abort(new Error("WaveSpeed 等待超时，请检查云端任务记录")), seconds * 1000);
-    const input = buildWaveSpeedRequest(settings, request, processCharacterPrompt);
+    let reference = request.retouchImage;
+    if (reference && !reference.startsWith("data:")) {
+      const url = new URL(reference, location.href);
+      // Local SillyTavern and blob URLs cannot be fetched by WaveSpeed.
+      if (url.protocol === "blob:" || url.origin === location.origin) {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) throw new Error("无法读取本地参考图");
+        const image = await response.blob();
+        if (!image.type.startsWith("image/")) throw new Error("参考图格式无效");
+        reference = await readFileAsDataUrl(image);
+      }
+    }
+    controller.signal.throwIfAborted();
+    const input = buildWaveSpeedRequest(settings, { ...request, retouchImage: reference }, processCharacterPrompt);
     const key = waveSpeedKeyStorage().getItem(waveSpeedKeyName);
     const proxy = String(settings.wavespeedProxy) === "true" ? getContext().getRequestHeaders() : null;
     const output = await runWaveSpeed(input, key, controller.signal, proxy);
     const imageData = typeof output === "string" ? output : await readFileAsDataUrl(output);
     controller.signal.throwIfAborted();
     clearTimeout(timeout);
-    const change = request.change || prompt;
-    const genParams = buildGenParams("WaveSpeed", { model: input.model, resolvedPrompt: input.body.prompt, size: input.body.size });
+    const change = request.change?.replaceAll("{修图}", "").trim() || prompt;
+    const genParams = buildGenParams(reference ? "WaveSpeed 修图" : "WaveSpeed", { model: input.model, resolvedPrompt: input.body.prompt, size: input.body.size });
     if (settings.cache != "0") {
       await setItemImg(prompt, imageData, { change, format: "image", genParams,
         onTailError: () => toastr.error("WaveSpeed 图片缓存写入失败") });
@@ -109691,7 +109792,7 @@ function updateImg2ImgUI() {
     $badge.text("\u7EAF\u6587\u751F\u56FE").css({ background: "", color: "" });
   }
   const currentMode2 = extension_settings87[extensionName]?.mode;
-  if (currentImg2ImgRefImage && currentMode2 !== "banana") {
+  if (currentImg2ImgRefImage && !["banana", "wavespeed"].includes(currentMode2)) {
     $channelHint.show();
   } else {
     $channelHint.hide();
@@ -110916,17 +111017,17 @@ async function executeImageGeneration() {
   }
   const hasImg2ImgRef = !!currentImg2ImgRefImage;
   const currentMode2 = extension_settings87[extensionName]?.mode;
-  if (hasImg2ImgRef && currentMode2 !== "banana") {
-    toastr.warning("\u26A0\uFE0F \u5F53\u524D\u63D2\u4EF6\u751F\u56FE\u6E20\u9053\u975E OpenAI (Banana)\uFF0C\u56FE\u751F\u56FE\u53C2\u8003\u56FE\u4EC5\u5728 OpenAI / Grok \u6E20\u9053\u4E0B\u652F\u6301\uFF0C\u8BF7\u5148\u5728\u63D2\u4EF6\u751F\u56FE\u8BBE\u7F6E\u4E2D\u5207\u6362\u751F\u56FE\u6E20\u9053\uFF01");
+  if (hasImg2ImgRef && !["banana", "wavespeed"].includes(currentMode2)) {
+    toastr.warning("请切换至 Banana/Grok 或 WaveSpeed 模式后再使用参考图");
     return;
   }
   const requestId = `vag_img_${Date.now()}_${Math.random().toString(36).substr(2, 8)}`;
   activeImageRequestId = requestId;
   isGeneratingImage = true;
-  const isImg2Img = hasImg2ImgRef && currentMode2 === "banana";
-  const statusMsg = isImg2Img ? "\u6B63\u5728\u8C03\u7528 OpenAI / Grok \u6E20\u9053\u6267\u884C\u56FE\u751F\u56FE..." : "\u6B63\u5728\u53D1\u9001\u751F\u56FE\u6307\u4EE4\u81F3\u751F\u56FE\u5F15\u64CE...";
+  const isImg2Img = hasImg2ImgRef;
+  const statusMsg = isImg2Img ? "正在使用参考图生成图片…" : "正在发送生图指令至生图引擎…";
   updateImageUIState(true, statusMsg);
-  toastr.info(isImg2Img ? "\u{1F3A8} \u6B63\u5728\u8C03\u7528 OpenAI \u6E20\u9053\u6267\u884C\u56FE\u751F\u56FE..." : "\u{1F3A8} \u6B63\u5728\u8C03\u7528\u751F\u56FE\u529F\u80FD\u751F\u6210\u56FE\u7247\u8D44\u4EA7...", "\u751F\u56FE\u8BF7\u6C42\u5DF2\u53D1\u9001", { timeOut: 3e3 });
+  toastr.info(statusMsg, "生图请求已发送", { timeOut: 3e3 });
   const startTime = Date.now();
   const handleImageResponse2 = async (responseData) => {
     if (!responseData || responseData.id !== requestId) {
@@ -119879,6 +119980,7 @@ async function initUI({ check_update: check_update2 }) {
         saveSettingsDebounced74();
         if (settingKey === "mode") {
           updateGenerationModeHandlers();
+          updateImg2ImgUI();
           updateKeepAliveStatus();
           updateModeNavVisibility(settingsModal);
         }
