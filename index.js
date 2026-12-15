@@ -16,6 +16,7 @@
  * 尊重原创，从你我做起。
  * ====================================================
  */
+import { buildWaveSpeedRequest, runWaveSpeed, waveSpeedDefaults } from "./wavespeed.js";
 import { saveSettingsDebounced as saveSettingsDebounced2 } from "../../../../script.js";
 import { extension_settings } from "../../../extensions.js";
 import { saveSettingsDebounced as saveSettingsDebounced3 } from "../../../../script.js";
@@ -3086,6 +3087,7 @@ var init_config = __esm({
       vibeJiuguanchucun: "true",
       convertToJpegStorage: "false",
       jiuguanStorage: {},
+      ...waveSpeedDefaults,
       banana: {
         apiKey: "123456",
         apiUrl: "http://localhost:8008",
@@ -17379,6 +17381,7 @@ var init_taskQueue = __esm({
       AUTO_CLICK: "auto_click",
       SD: "sd",
       LLM: "llm",
+      WAVESPEED: "wavespeed",
       BANANA: "banana"
     };
     TaskQueue = class {
@@ -46042,6 +46045,7 @@ function getImageSizeConfigKeys(mode) {
     "sd": { widthKey: "sd_cwidth", heightKey: "sd_cheight", modeName: "SD" },
     "novelai": { widthKey: "novelai_width", heightKey: "novelai_height", modeName: "NovelAI" },
     "comfyui": { widthKey: "comfyui_width", heightKey: "comfyui_height", modeName: "ComfyUI" },
+    "wavespeed": { widthKey: "wavespeedWidth", heightKey: "wavespeedHeight", modeName: "WaveSpeed" },
     "banana": { widthKey: null, heightKey: null, modeName: "Banana" }
   };
   return configMap[mode] || configMap["comfyui"];
@@ -48110,7 +48114,7 @@ var init_imageGenStats = __esm({
   "utils/imageGenStats.js"() {
     init_settingsSaveScheduler();
     init_config();
-    KNOWN_BACKENDS = ["sd", "comfyui", "banana", "novelai"];
+    KNOWN_BACKENDS = ["wavespeed", "sd", "comfyui", "banana", "novelai"];
   }
 });
 
@@ -52259,6 +52263,81 @@ async function generateBananaImage({ prompt: prompt2, width, height, change, ret
     throw error;
   }
 }
+const waveSpeedKeyName = "st-chatu8.wavespeed.apiKey";
+function waveSpeedKeyStorage() {
+  return getContext().accountStorage || sessionStorage;
+}
+
+function initWaveSpeedUI(modal) {
+  const key = modal.find("#wavespeedKey");
+  key.val(waveSpeedKeyStorage().getItem(waveSpeedKeyName) || "");
+  key.on("input", function() {
+    waveSpeedKeyStorage().setItem(waveSpeedKeyName, this.value.trim());
+  });
+  modal.find("#wavespeedReveal").on("click", function() {
+    const reveal = key.attr("type") === "password";
+    key.attr("type", reveal ? "text" : "password");
+    $(this).find("i").toggleClass("fa-eye", !reveal).toggleClass("fa-eye-slash", reveal);
+  });
+}
+
+async function waveSpeedGenerate(request) {
+  const settings = extension_settings[extensionName];
+  const { id, prompt } = request;
+  const taskId = taskQueue.addTask({ name: (prompt || "").slice(0, 30), type: TaskType.WAVESPEED, prompt });
+  taskQueue.updateStatus(taskId, TaskStatus.RUNNING);
+  const controller = new AbortController();
+  const cancel = data => {
+    if (data.taskId === taskId) controller.abort(new Error("已取消 WaveSpeed 本地等待"));
+  };
+  eventSource.on("st_chatu8_task_cancelled", cancel);
+  let timeout;
+  let result;
+  try {
+    const seconds = Number(settings.wavespeedTimeout);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("超时时间应为 1 至 3600 秒");
+    timeout = setTimeout(() => controller.abort(new Error("WaveSpeed 等待超时，请检查云端任务记录")), seconds * 1000);
+    const input = buildWaveSpeedRequest(settings, request, processCharacterPrompt);
+    const key = waveSpeedKeyStorage().getItem(waveSpeedKeyName);
+    const proxy = String(settings.wavespeedProxy) === "true" ? getContext().getRequestHeaders() : null;
+    const output = await runWaveSpeed(input, key, controller.signal, proxy);
+    const imageData = typeof output === "string" ? output : await readFileAsDataUrl(output);
+    controller.signal.throwIfAborted();
+    clearTimeout(timeout);
+    const change = request.change || prompt;
+    const genParams = buildGenParams("WaveSpeed", { model: input.model, resolvedPrompt: input.body.prompt, size: input.body.size });
+    if (settings.cache != "0") {
+      await setItemImg(prompt, imageData, { change, format: "image", genParams,
+        onTailError: () => toastr.error("WaveSpeed 图片缓存写入失败") });
+    }
+    controller.signal.throwIfAborted();
+    result = { success: true, imageData, change, isVideo: false, format: "image" };
+  } catch (error) {
+    const message = String(controller.signal.reason?.message || error.message).replace(/[<>]/g, "").slice(0, 400);
+    addLog("[WaveSpeed] " + message);
+    result = { success: false, error: message };
+  } finally {
+    clearTimeout(timeout);
+    eventSource.removeListener("st_chatu8_task_cancelled", cancel);
+  }
+  if (taskQueue.isTaskInQueue(taskId)) {
+    taskQueue.completeTask(taskId, result.success);
+    recordImageGeneration("wavespeed", result.success);
+  }
+  eventSource.emit(EventType.GENERATE_IMAGE_RESPONSE, { id, prompt, ...result });
+}
+
+let waveSpeedListening = false;
+function replaceWithWaveSpeed() {
+  const active = isPluginEnabled() && extension_settings[extensionName].mode === "wavespeed";
+  if (active !== waveSpeedListening) {
+    if (active) eventSource.on(EventType.GENERATE_IMAGE_REQUEST, waveSpeedGenerate);
+    else eventSource.removeListener(EventType.GENERATE_IMAGE_REQUEST, waveSpeedGenerate);
+    waveSpeedListening = active;
+  }
+  if (active) initializeImageProcessing();
+}
+
 async function bananaGenerate(requestData) {
   clearLog();
   let { id, prompt: prompt2, width, height, change, retouchPrompt, retouchImage, videoPrompt, videoImage } = requestData;
@@ -67392,7 +67471,7 @@ var init_mainSettingsModule = __esm({
 
 \u53EF\u4FEE\u6539\u7684\u914D\u7F6E\u9879\u53CA\u5176\u8DEF\u5F84\uFF1A
 - scriptEnabled: \u5E03\u5C14\u503C, \u542F\u7528/\u7981\u7528\u63D2\u4EF6
-- mode: \u5B57\u7B26\u4E32, \u53EF\u9009 "sd" / "novelai" / "comfyui" / "banana"
+- mode: \u5B57\u7B26\u4E32, \u53EF\u9009 "sd" / "novelai" / "comfyui" / "banana" / "wavespeed"
 - client: \u5B57\u7B26\u4E32, \u53EF\u9009 "browser" / "jiuguan"
 - dbclike: \u5E03\u5C14\u5B57\u7B26\u4E32 "true"/"false", \u9690\u85CF\u6309\u94AE\u6A21\u5F0F
 - collapseImage: \u5E03\u5C14\u5B57\u7B26\u4E32 "true"/"false", \u6298\u53E0\u56FE\u7247
@@ -74063,7 +74142,7 @@ var init_configDescriptions = __esm({
       imageSizeScale: "\u804A\u5929\u6846\u5185\u7684\u56FE\u7247\u663E\u793A\u5927\u5C0F\u767E\u5206\u6BD4 ('100', '75', '50', '25')",
       collapseImage: "\u662F\u5426\u9ED8\u8BA4\u6298\u53E0\u5927\u56FE\u7247 (\u5E03\u5C14\u5B57\u7B26\u4E32 'true'/'false')",
       // 后端工作模式
-      mode: "\u5F53\u524D\u9009\u62E9\u7684\u56FE\u50CF\u751F\u6210\u540E\u7AEF\uFF0C\u53EF\u9009\u503C\u4E3A\uFF1A'comfyui', 'novelai', 'sd', 'banana'",
+      mode: "\u5F53\u524D\u9009\u62E9\u7684\u56FE\u50CF\u751F\u6210\u540E\u7AEF\uFF0C\u53EF\u9009\u503C\u4E3A\uFF1A'comfyui', 'novelai', 'sd', 'banana', 'wavespeed'",
       videoChannel: "\u5F53\u524D\u9009\u62E9\u7684\u89C6\u9891\u751F\u6210\u6E20\u9053\uFF0C\u53EF\u9009\u503C\u4E3A\uFF1A'none', 'comfyui', 'runninghub'",
       client: "\u5BA2\u6237\u7AEF\u73AF\u5883\u6807\u8BC6\uFF0C\u5E38\u89C4\u4E3A 'browser','jiuguan'\u51B3\u5B9A\u4E86\u4ECE\u54EA\u91CC\u53D1\u8D77\u751F\u56FE\u8BF7\u6C42\uFF0C\u5982\u679C\u4ECE\u6D4F\u89C8\u5668\u53D1\u60C5\u8BF7\u6C42\u53EF\u80FD\u4F1A\u78B0\u5230\u8DE8\u57DF\u95EE\u9898",
       scriptEnabled: "\u4E3B\u63D2\u4EF6\u529F\u80FD\u662F\u5426\u5DF2\u5F00\u542F (\u5E03\u5C14\u503C)",
@@ -75413,7 +75492,7 @@ function checkRequiredConfigs() {
   const mode = s.mode || "comfyui";
   results.push({
     name: "\u751F\u56FE\u540E\u7AEF (mode)",
-    ok: ["comfyui", "novelai", "sd", "banana"].includes(mode),
+    ok: ["comfyui", "novelai", "sd", "banana", "wavespeed"].includes(mode),
     value: mode
   });
   results.push({
@@ -75439,6 +75518,10 @@ function checkRequiredConfigs() {
       ok: !!s.novelaiApi && s.novelaiApi !== "000000",
       value: s.novelaiApi ? "(\u5DF2\u914D\u7F6E)" : "(\u672A\u586B)"
     });
+  } else if (mode === "wavespeed") {
+    const configured = !!waveSpeedKeyStorage().getItem(waveSpeedKeyName);
+    results.push({ name: "WaveSpeed API Key", ok: configured, value: configured ? "已配置" : "未填" });
+    results.push({ name: "WaveSpeed 模型", ok: !!s.wavespeedModel, value: s.wavespeedModel });
   } else if (mode === "banana") {
     const b = s.banana || {};
     results.push({
@@ -77267,6 +77350,8 @@ function getSettingsContextPrompt() {
   if (mode === "novelai") {
     contextStr += `- novelaiApi: ${settings3.novelaiApi ? "(\u5DF2\u914D\u7F6E)" : "(\u672A\u586B)"}
 `;
+  } else if (mode === "wavespeed") {
+    contextStr += `- wavespeedModel: ${settings3.wavespeedModel}\n`;
   } else if (mode === "banana") {
     const b = settings3.banana || {};
     contextStr += `- banana.apiUrl: ${b.apiUrl || "(\u672A\u586B)"}
@@ -95209,6 +95294,7 @@ var typeTexts = {
   [TaskType.RUNNINGHUB_REF2VID]: "runninghub\u53C2\u8003\u751F\u89C6\u9891",
   [TaskType.AUTO_CLICK]: "\u81EA\u52A8\u70B9\u51FB",
   [TaskType.LLM]: "LLM \u8BF7\u6C42",
+  [TaskType.WAVESPEED]: "WaveSpeed 生图",
   [TaskType.BANANA]: "Banana \u751F\u56FE",
   [TaskType.SD]: "SD \u751F\u56FE"
 };
@@ -95271,6 +95357,9 @@ function handleCancelTask(taskId) {
   } else if (task.type === TaskType.NOVELAI) {
     eventSource33.emit("st_chatu8_cancel_novelai_task", { taskId });
     console.log("[TaskManager] \u5DF2\u89E6\u53D1 NovelAI \u53D6\u6D88\u4E8B\u4EF6");
+  } else if (task.type === TaskType.WAVESPEED) {
+    // taskQueue.cancelTask already emitted the per-task cancellation event.
+    addLog("[WaveSpeed] 已停止等待云端任务");
   } else if (task.type === TaskType.BANANA) {
     eventSource33.emit("st_chatu8_cancel_banana_task", { taskId });
     console.log("[TaskManager] \u5DF2\u89E6\u53D1 Banana \u53D6\u6D88\u4E8B\u4EF6");
@@ -95673,6 +95762,8 @@ async function handleExportLog() {
 `;
     settingsInfo += `- weilin lora\u62A5\u9519\u4FEE\u590D: ${settings3.weilin_lora_fix || "\u65E0"}
 `;
+  } else if (mode === "wavespeed") {
+    settingsInfo += `WaveSpeed · ${settings3.wavespeedModel}\n`;
   } else if (mode === "banana") {
     const banana = settings3.banana || {};
     settingsInfo += `\u3010Banana / Grok \u8BBE\u7F6E\u3011
@@ -95721,6 +95812,7 @@ function handleClearLog() {
   });
 }
 var BACKEND_LABELS = {
+  wavespeed: { name: "WaveSpeed", icon: "🌊", color: "#26A69A" },
   sd: { name: "SD WebUI", icon: "\u{1F5BC}\uFE0F", color: "#42A5F5" },
   comfyui: { name: "ComfyUI", icon: "\u{1F527}", color: "#AB47BC" },
   banana: { name: "Banana / Grok", icon: "\u{1F34C}", color: "#FFA726" },
@@ -118314,9 +118406,9 @@ function initAutoLLMClick() {
 var settings2;
 var currentPreviewTheme2 = {};
 var generationTabs3 = ["sd", "novelai", "comfyui", "runninghub"];
-var MODE_NAV_TABS = ["sd", "novelai", "comfyui", "runninghub", "banana"];
+var MODE_NAV_TABS = ["sd", "novelai", "comfyui", "runninghub", "banana", "wavespeed"];
 var VIDEO_NAV_TABS = ["runninghub_video", "comfyui_video", "video_assets", "video_asset_gen"];
-var tabIds = ["main", "sd", "novelai", "comfyui", "comfyui_video", "runninghub", "runninghub_video", "video_assets", "video_asset_gen", "banana", "llm", "vocabulary", "knowledgeBase", "character", "theme", "fab", "image-cache", "regex", "send_data", "about", "log"];
+var tabIds = ["main", "sd", "novelai", "comfyui", "comfyui_video", "runninghub", "runninghub_video", "video_assets", "video_asset_gen", "banana", "wavespeed", "llm", "vocabulary", "knowledgeBase", "character", "theme", "fab", "image-cache", "regex", "send_data", "about", "log"];
 var FAB_ICON_ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 var FAB_ICON_MAX_FILE_SIZE = 5 * 1024 * 1024;
 var FAB_ICON_MAX_DIMENSION = 512;
@@ -118579,6 +118671,7 @@ function updateGenerationModeHandlers() {
   replaceWithnovelai();
   replaceWithcomfyui();
   replaceWithBanana();
+  replaceWithWaveSpeed();
   replaceWithRunningHub();
   addLog("[UI] Generation mode handlers updated for mode: " + extension_settings117[extensionName].mode);
 }
@@ -118648,7 +118741,7 @@ async function initUI({ check_update: check_update2 }) {
       settings2.theme_id = "\u9ED8\u8BA4-\u767D\u5929";
     }
     applyTheme(settings2.themes[settings2.theme_id]);
-    const mainKeys = ["scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
+    const mainKeys = [...Object.keys(waveSpeedDefaults), "scriptEnabled", "helpTipsEnabled", "disablePluginToast", "newlineFixEnabled", "mode", "client", "displayMode", "heavyFrontendMode", "insertOriginalText", "dbclike", "collapseImage", "zidongdianji", "zidongdianji2", "longPressToEdit", "clickToPreview", "startTag", "endTag", "cache", "sdUrl", "st_chatu8_sd_auth", "comfyuiUrl", "comfyui_max_concurrency", "comfyui_timeout", "novelaiApi", "novelaisite", "novelaiOtherSite", "enableCloudQueue", "cloudQueueUrl", "cloudQueueGreeting", "showQueueGreeting", "novelaimode", "novelai_v5_effort", "novelai_sampler", "Schedule", "novelai_v5_schedule", "nai3Scale", "cfg_rescale", "AI_use_coords", "sm", "dyn", "nai3Variety", "nai3Deceisp", "sd_cwidth", "sd_cheight", "sd_csteps", "sd_cseed", "sdCfgScale", "restoreFaces", "novelai_width", "novelai_height", "novelai_steps", "novelai_seed", "nai3VibeTransfer", "enableVibeGroupTransfer", "randomVibeGroup", "normalizeRefStrength", "InformationExtracted", "ReferenceStrength", "nai3CharRef", "nai5PreciseCharRef", "nai3StylePerception", "comfyui_width", "comfyui_height", "comfyui_steps", "comfyui_seed", "cfg_comfyui", "worker", "ipa", "c_fenwei", "c_xijie", "c_quanzhong", "c_idquanzhong", "AQT_sd", "UCP_sd", "AQT_novelai", "UCP_novelai", "AQT_comfyui", "UCP_comfyui", "addFurryDataset", "sd_cupscale_factor", "sd_chires_fix", "sd_chires_steps", "sd_cdenoising_strength", "sd_cclip_skip", "sd_cadetailer", "worldBookEnabled", "ai_temperature", "ai_top_p", "ai_presence_penalty", "ai_frequency_penalty", "ai_stream", "ai_private", "ai_token", "vocabulary_search_startswith", "vocabulary_search_limit", "vocabulary_search_sort", "enablePregen", "autoLLMImageGen", "randomYushe", "aiAutonomousResolution", "videoChannel", "imageAlignment", "imageSizeScale", "imageGenInterval", "translation_system_prompt", "ai_test_system", "ai_test_user", "ai_test_output", "jiuguanchucun", "vibeJiuguanchucun", "convertToJpegStorage", "weilin_lora_fix"];
     mainKeys.forEach((key) => {
       const element = document.getElementById(key);
       if (element) {
@@ -119184,6 +119277,7 @@ async function initUI({ check_update: check_update2 }) {
   initImageCache(settingsModal);
   init(settingsModal);
   initBananaUI(settingsModal);
+  initWaveSpeedUI(settingsModal);
   initRunningHubUI(settingsModal);
   initComfyUIVideoUI(settingsModal);
   initVideoAssets(settingsModal);
@@ -120553,6 +120647,7 @@ async function chenk() {
   }
   replaceWithcomfyui();
   replaceWithBanana();
+  replaceWithWaveSpeed();
   replaceWithRunningHub();
   replaceWithnovelai();
   replaceWithSd();

@@ -1,0 +1,54 @@
+<div class="st-chatu8-settings-banana">
+    <div class="st-chatu8-settings-section">
+        <h3>WaveSpeed AI · 文生图</h3>
+        <div class="st-chatu8-field-col">
+            <label for="wavespeedKey">API Key</label>
+            <div class="st-chatu8-profile-controls">
+                <input type="password" id="wavespeedKey" class="st-chatu8-text-input" autocomplete="off" placeholder="输入 WaveSpeed API Key">
+                <button type="button" id="wavespeedReveal" class="st-chatu8-icon-btn" title="显示或隐藏密钥" aria-label="显示或隐藏密钥"><i class="fa-solid fa-eye"></i></button>
+            </div>
+            <p class="st-chatu8-help-text"><a href="https://wavespeed.ai/accesskey" target="_blank" rel="noopener noreferrer">获取密钥</a> · 保存在当前酒馆账号中。生成任务可能产生费用。</p>
+        </div>
+        <div class="st-chatu8-field-col">
+            <label for="wavespeedModel">图像模型</label>
+            <input id="wavespeedModel" type="text" class="st-chatu8-text-input" placeholder="wavespeed-ai/z-image/turbo">
+            <p class="st-chatu8-help-text">填写 <a href="https://wavespeed.ai/docs/" target="_blank" rel="noopener noreferrer">模型文档</a> 中 https://api.wavespeed.ai/api/v3/ 后的路径，也可粘贴完整官方接口地址。</p>
+        </div>
+        <div class="st-chatu8-field">
+            <label for="wavespeedProxy">通过酒馆代理请求</label>
+            <div class="st-chatu8-toggle"><input id="wavespeedProxy" type="checkbox"><span class="st-chatu8-slider"></span></div>
+        </div>
+        <p class="st-chatu8-help-text">默认浏览器直连。遇到跨域限制时，可在已开启 enableCorsProxy 的可信酒馆上使用代理。</p>
+        <div class="st-chatu8-field">
+            <label for="wavespeedTimeout">超时（秒）</label>
+            <input id="wavespeedTimeout" type="number" min="1" max="3600" class="st-chatu8-text-input">
+        </div>
+        <p class="st-chatu8-help-text">取消或超时只停止本地等待，已提交的云端任务可能继续计费。</p>
+    </div>
+    <div class="st-chatu8-settings-section">
+        <h3>画面与提示词</h3>
+        <div class="st-chatu8-field">
+            <label for="wavespeedSendSize">发送尺寸（size）</label>
+            <div class="st-chatu8-toggle"><input id="wavespeedSendSize" type="checkbox"><span class="st-chatu8-slider"></span></div>
+        </div>
+        <div class="st-chatu8-field">
+            <label for="wavespeedWidth">宽度</label>
+            <input type="number" id="wavespeedWidth" min="1" step="1" class="st-chatu8-text-input">
+            <label for="wavespeedHeight">高度</label>
+            <input type="number" id="wavespeedHeight" min="1" step="1" class="st-chatu8-text-input">
+        </div>
+        <div class="st-chatu8-field-col">
+            <label for="wavespeedPrefix">固定前缀</label>
+            <textarea id="wavespeedPrefix" class="st-chatu8-textarea" rows="2" placeholder="可选，添加在画面描述之前"></textarea>
+        </div>
+        <div class="st-chatu8-field-col">
+            <label for="wavespeedSuffix">固定后缀</label>
+            <textarea id="wavespeedSuffix" class="st-chatu8-textarea" rows="2" placeholder="可选，添加在画面描述之后"></textarea>
+        </div>
+        <div class="st-chatu8-field-col">
+            <label for="wavespeedExtra">模型附加参数（JSON）</label>
+            <textarea id="wavespeedExtra" class="st-chatu8-textarea" rows="3" placeholder='{"seed": 42}'></textarea>
+            <p class="st-chatu8-help-text">仅填写模型支持的字段。使用 aspect_ratio 的模型请关闭发送尺寸，再填写如 {"aspect_ratio":"16:9"}。每次显示第一张结果。</p>
+        </div>
+    </div>
+</div>
