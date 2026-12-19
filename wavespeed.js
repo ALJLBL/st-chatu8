@@ -7,9 +7,12 @@ export const waveSpeedDefaults = {
   wavespeedEditModel: "",
   wavespeedEditField: "auto",
   wavespeedEditExtra: "",
+  wavespeedAspectRatio: "auto",
+  wavespeedResolution: "default",
   wavespeedWidth: "1024",
   wavespeedHeight: "1024",
   wavespeedSendSize: "true",
+  wavespeedUsePromptSize: "false",
   wavespeedProxy: "false",
   wavespeedPrefix: "",
   wavespeedSuffix: "",
@@ -22,7 +25,8 @@ const referenceFields = ["images", "image", "input_image", "input_images", "refe
 
 export function modelPath(value) {
   const path = (value || "").trim();
-  return path.startsWith(api) ? path.slice(api.length) : path;
+  const id = path.startsWith(api) ? path.slice(api.length) : path;
+  return id === "wavespeed-ai/bytedance/seedream-v5.5" ? "bytedance/seedream-v5.5" : id;
 }
 
 // WaveSpeed exposes the OpenAPI request schema alongside each model ID.
@@ -32,8 +36,9 @@ export function classifyWaveSpeedModels(data) {
   const generation = new Map();
   const editing = new Map();
   for (const entry of models) {
-    const id = entry?.model_id;
-    if (typeof id !== "string" || !validModel.test(id)) continue;
+    if (typeof entry?.model_id !== "string") continue;
+    const id = modelPath(entry.model_id);
+    if (!validModel.test(id)) continue;
     const type = String(entry.type || "").toLowerCase().replaceAll("_", "-");
     const schema = entry.api_schema?.api_schemas?.[0]?.request_schema;
     const props = schema?.properties;
@@ -46,7 +51,7 @@ export function classifyWaveSpeedModels(data) {
     const editType = /image-to-image|image-edit|image2image|img2img|inpaint/.test(type);
     const textType = /text-to-image|text2image|txt2img/.test(type);
     if (!editType && !textType && type && !type.includes("image")) continue;
-    const info = { id, name: entry.name || id, size: known ? !!props.size : undefined };
+    const info = { id, name: entry.name || id, dimensions: known ? sizeCapabilities(props) : undefined };
     if (field || (!known && (editType || /[/-]edit($|[/-])/.test(id)))) {
       const array = props?.[field]?.type === "array" || (!props?.[field]?.type && field?.endsWith("s"));
       editing.set(id, { ...info, field, array });
@@ -65,6 +70,123 @@ export async function fetchWaveSpeedModels(key, signal, proxyHeaders) {
   return classifyWaveSpeedModels(await query("models"));
 }
 
+// The v3 quickstart uses size for Z-Image. Other models expose different
+// request fields. Save only the relevant part of the schema for offline use.
+function sizeCapabilities(props) {
+  if (props.size) return { mode: "size", values: props.size.enum, ratios: props.aspect_ratio ? props.aspect_ratio.enum || [] : null };
+  if (props.width && props.height) return { mode: "pixels" };
+  if (props.aspect_ratio || props.resolution) {
+    return {
+      mode: "ratio",
+      ratios: props.aspect_ratio ? props.aspect_ratio.enum || [] : null,
+      resolutions: props.resolution?.enum
+    };
+  }
+  return { mode: "none" };
+}
+
+const seedream55 = {
+  mode: "ratio",
+  ratios: ["1:1", "1:2", "2:1", "1:3", "3:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9"],
+  resolutions: ["1k", "1.5k", "2k", "3k"]
+};
+
+function nearest(values, distance) {
+  let best;
+  let minimum = Infinity;
+  for (const value of values || []) {
+    const score = distance(value);
+    if (score < minimum) {
+      minimum = score;
+      best = value;
+    }
+  }
+  return best;
+}
+
+function aspectRatio(width, height, ratios) {
+  if (ratios.length) {
+    const closest = nearest(ratios, ratio => {
+      const [w, h] = String(ratio).split(":").map(Number);
+      return Math.abs(Math.log(width * h / (height * w)));
+    });
+    if (!closest) throw new Error("模型未提供可用比例，请关闭发送尺寸并填写附加参数");
+    return closest;
+  }
+  let a = width, b = height;
+  while (b) [a, b] = [b, a % b];
+  return width / a + ":" + height / a;
+}
+
+function dimensionSpec(settings) {
+  const model = modelPath(settings.wavespeedModel);
+  const info = settings.wavespeedModelInfo?.id === model ? settings.wavespeedModelInfo : null;
+  // The Seedream 5.5 endpoint uses tiers even when the saved catalog only has a size boolean.
+  if (model === "bytedance/seedream-v5.5") return seedream55;
+  if (info?.dimensions) return info.dimensions;
+  return { mode: info?.size === false ? "none" : "size" };
+}
+
+export function waveSpeedRatios(settings) {
+  const ratios = dimensionSpec(settings).ratios?.filter(value => /^\d+:\d+$/.test(value));
+  return ratios?.length ? ratios : seedream55.ratios;
+}
+
+export function waveSpeedResolutions(settings) {
+  return dimensionSpec(settings).resolutions || [];
+}
+
+export function waveSpeedSizeParams(settings, request = {}, promptSize = null, extra = {}) {
+  if (String(settings.wavespeedSendSize) !== "true") return {};
+  const spec = dimensionSpec(settings);
+  const manual = request.width && request.height;
+  const ratio = !manual && settings.wavespeedAspectRatio !== "auto" && settings.wavespeedAspectRatio;
+  if (ratio && !waveSpeedRatios(settings).includes(ratio)) throw new Error("当前模型不支持所选比例，请重新选择");
+  if (ratio && (spec.mode === "none" || (spec.mode === "ratio" && !spec.ratios))) {
+    throw new Error("模型没有提供宽高比参数，请改用自动或关闭发送尺寸");
+  }
+  if (spec.mode === "none") return {};
+  const auto = usePromptDimensions(settings) ? promptSize : null;
+  let width = Number(request.width || auto?.[1] || settings.wavespeedWidth);
+  let height = Number(request.height || auto?.[2] || settings.wavespeedHeight);
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error("宽高必须为正整数");
+  if (ratio && spec.ratios && spec.mode === "size") return { aspect_ratio: ratio };
+  if (ratio && spec.mode !== "ratio") {
+    // Preserve approximate pixel area for models that only take dimensions.
+    const [w, h] = ratio.split(":").map(Number);
+    const scale = Math.max(1, Math.round(Math.sqrt(width * height / (w * h))));
+    width = scale * w;
+    height = scale * h;
+  }
+  if (spec.mode === "pixels") return { width, height };
+  if (spec.mode === "size") {
+    const size = width + "*" + height;
+    if (!spec.values?.length) return { size };
+    const allowed = spec.values.find(value => String(value).replace(/[x×]/i, "*") === size);
+    if (!allowed) throw new Error("模型不支持此尺寸，可选 " + spec.values.join("、"));
+    return { size: allowed };
+  }
+  const params = {};
+  if (spec.ratios) params.aspect_ratio = ratio || aspectRatio(width, height, spec.ratios);
+  // Tiers affect billing. Never infer a higher tier from pixels.
+  if (spec.resolutions?.length) {
+    const selected = settings.wavespeedResolution;
+    const tier = selected && selected !== "default" ? selected :
+      extra.resolution ?? (spec === seedream55 ? "1k" : undefined);
+    if (tier != null) {
+      if (!spec.resolutions.includes(tier)) throw new Error("当前模型不支持此分辨率档位，请重新选择");
+      params.resolution = tier;
+    }
+  }
+  return params;
+}
+
+export function usePromptDimensions(settings) {
+  return String(settings.aiAutonomousResolution) !== "false" &&
+    String(settings.wavespeedUsePromptSize) === "true" &&
+    (!settings.wavespeedAspectRatio || settings.wavespeedAspectRatio === "auto");
+}
+
 export function buildWaveSpeedRequest(settings, request, expandPrompt) {
   const edit = !!request.retouchImage || request.change?.includes("{修图}");
   const model = modelPath(edit ? settings.wavespeedEditModel : settings.wavespeedModel);
@@ -73,11 +195,9 @@ export function buildWaveSpeedRequest(settings, request, expandPrompt) {
   }
   if (edit && !model) throw new Error("请先在 WaveSpeed 设置中选择修图模型");
   if (!validModel.test(model)) throw new Error("请填写有效的 WaveSpeed 模型路径");
-  const info = edit ? settings.wavespeedEditModelInfo : settings.wavespeedModelInfo;
-  const matched = info?.id === model ? info : null;
   let text = edit ? request.retouchPrompt?.trim() : request.change?.trim() || request.prompt?.trim() || "";
   if (!text) throw new Error(edit ? "请输入修图指令" : "请输入生图提示词");
-  const size = !edit && text.match(/[,，]?\s*(\d{2,5})[xX×](\d{2,5})\s*$/);
+  const size = !edit && text.match(/[,，]?\s*(\d{2,5})[xX×*](\d{2,5})\s*$/);
   if (size) text = text.slice(0, size.index).trim();
   if (!text) throw new Error("请输入生图提示词");
   const prompt = [settings.wavespeedPrefix, expandPrompt(text), settings.wavespeedSuffix]
@@ -95,19 +215,19 @@ export function buildWaveSpeedRequest(settings, request, expandPrompt) {
     const source = request.retouchImage;
     if (!source) throw new Error("修图需要一张参考图");
     if (!/^(https:\/\/|data:image\/[\w.+-]+;base64,)/i.test(source)) throw new Error("参考图须为 HTTPS 地址或图片数据");
+    const info = settings.wavespeedEditModelInfo;
+    const matched = info?.id === model ? info : null;
     const override = settings.wavespeedEditField;
     const auto = !override || override === "auto";
     const field = auto ? matched?.field || "images" : override;
     if (!referenceFields.includes(field)) throw new Error("无法识别修图模型的参考图参数");
     const array = auto && matched?.field ? matched.array : field.endsWith("s");
     body[field] = array ? [source] : source;
-  }
-  if (!edit && matched?.size !== false && String(settings.wavespeedSendSize) === "true") {
-    const auto = String(settings.aiAutonomousResolution) === "false" ? null : size;
-    const width = Number(request.width || auto?.[1] || settings.wavespeedWidth);
-    const height = Number(request.height || auto?.[2] || settings.wavespeedHeight);
-    if (![width, height].every(n => Number.isInteger(n) && n > 0)) throw new Error("宽高必须为正整数");
-    body.size = width + "*" + height;
+  } else {
+    const dimensions = waveSpeedSizeParams(settings, request, size, extra);
+    if (dimensions.aspect_ratio) delete body.size;
+    if (dimensions.size || dimensions.width) delete body.aspect_ratio;
+    Object.assign(body, dimensions);
   }
   return { model, body };
 }

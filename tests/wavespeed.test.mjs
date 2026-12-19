@@ -10,13 +10,13 @@ const key = "mock-only";
 const signal = new AbortController().signal;
 
 test("natural language, manual dimensions and model-specific parameters", () => {
-  assert.deepEqual(build().body, { prompt: "雨后山林", size: "1216*832" });
+  assert.deepEqual(build({ wavespeedUsePromptSize: "true" }).body, { prompt: "雨后山林", size: "1216*832" });
   assert.deepEqual(build({ wavespeedPrefix: "描绘", wavespeedSuffix: "工笔" },
     { change: "飞鸟, 832x1216", width: 512, height: 768 }).body,
     { prompt: "描绘 飞鸟 工笔", size: "512*768" });
   assert.deepEqual(build({ wavespeedSendSize: "false", wavespeedExtra: '{"aspect_ratio":"16:9"}' }).body,
     { prompt: "雨后山林", aspect_ratio: "16:9" });
-  assert.equal(build({ aiAutonomousResolution: "false" }).body.size, "1024*1024");
+  assert.equal(build({ aiAutonomousResolution: "false", wavespeedUsePromptSize: "true" }).body.size, "1024*1024");
 });
 
 test("invalid input is rejected before billing", async () => {
@@ -74,7 +74,10 @@ function model(model_id, type, properties, required = []) {
 }
 
 const catalog = [
-  model("bytedance/seedream-v5.5", "text-to-image", { prompt: {}, resolution: {} }),
+  model("bytedance/seedream-v5.5", "text-to-image", {
+    prompt: {}, resolution: { enum: ["1k", "1.5k", "2k", "3k"] },
+    aspect_ratio: { enum: ["1:1", "3:2", "2:3", "16:9", "9:16"] }
+  }),
   model("bytedance/seedream-v5.5/edit", "image-to-image", { prompt: {}, images: { type: "array" } }, ["images"]),
   model("example/retouch", "image-to-image", { prompt: {}, image: { type: "string" } }),
   model("example/video", "image-to-video", { prompt: {}, image: {} }),
@@ -93,7 +96,7 @@ test("model detection uses authenticated GET and distinguishes reference inputs 
   assert.deepEqual([...generation.keys()], ["bytedance/seedream-v5.5", "example/both"]);
   assert.deepEqual([...editing.keys()], ["bytedance/seedream-v5.5/edit", "example/retouch", "example/both"]);
   const info = generation.get("bytedance/seedream-v5.5");
-  assert.deepEqual(build({ wavespeedModel: info.id, wavespeedModelInfo: info }).body, { prompt: "雨后山林" });
+  assert.deepEqual(build({ wavespeedModel: info.id, wavespeedModelInfo: info }).body, { prompt: "雨后山林", aspect_ratio: "1:1", resolution: "1k" });
 });
 
 test("catalog errors, empty results and unauthenticated detection", async t => {
@@ -130,5 +133,59 @@ test("manual editing fallback never silently submits text-only generation", () =
   assert.throws(() => build({}, edit), /选择修图模型/);
   assert.throws(() => build(settings, { ...edit, retouchImage: "" }), /参考图/);
   assert.throws(() => build(settings, { ...edit, retouchPrompt: "" }), /指令/);
-  assert.deepEqual(build(settings).body, { prompt: "雨后山林", size: "1216*832" });
+  assert.deepEqual(build(settings).body, { prompt: "雨后山林", size: "1024*1024" });
+});
+
+const landscape = { wavespeedWidth: "1248", wavespeedHeight: "832" };
+const seedream = {
+  ...landscape,
+  wavespeedModel: "bytedance/seedream-v5.5",
+  wavespeedModelInfo: classifyWaveSpeedModels(catalog).generation.get("bytedance/seedream-v5.5")
+};
+
+test("Z-Image uses the documented width*height syntax and a prompt cannot silently override settings", () => {
+  assert.deepEqual(build(landscape, { prompt: "山水，832x1216" }).body, { prompt: "山水", size: "1248*832" });
+  assert.equal(build({ ...landscape, wavespeedUsePromptSize: "true" }, { prompt: "山水，832*1216" }).body.size, "832*1216");
+  assert.equal(build({ ...landscape, wavespeedAspectRatio: "2:3" }).body.size, "832*1248");
+  assert.equal(build({ ...landscape, wavespeedAspectRatio: "2:3", wavespeedSendSize: false }).body.size, undefined);
+});
+
+test("Seedream uses aspect ratio and resolution, including cached profiles from before model detection", () => {
+  const expected = { prompt: "雨后山林", aspect_ratio: "3:2", resolution: "1k" };
+  assert.deepEqual(build(seedream).body, expected);
+  assert.deepEqual(build({ ...seedream, wavespeedModelInfo: { id: seedream.wavespeedModel, size: false } }).body, expected);
+  assert.deepEqual(build({ ...seedream, wavespeedModel: "wavespeed-ai/bytedance/seedream-v5.5" }).body, expected);
+  assert.deepEqual(build({ ...seedream, wavespeedSendSize: false }).body, { prompt: "雨后山林" });
+  assert.equal(build({ ...seedream, wavespeedWidth: 2048, wavespeedHeight: 2048 }).body.resolution, "1k");
+  assert.equal(build({ ...seedream, wavespeedModel: "wavespeed-ai/bytedance/seedream-v5.5" }).model, "bytedance/seedream-v5.5");
+});
+
+test("manual selection overrides prompt ratio, per-image dimensions still take precedence", () => {
+  const options = { ...seedream, wavespeedAspectRatio: "9:16", wavespeedUsePromptSize: "true" };
+  assert.equal(build(options).body.aspect_ratio, "9:16");
+  assert.equal(build(options, { width: 1600, height: 900 }).body.aspect_ratio, "16:9");
+  assert.throws(() => build({ ...options, wavespeedAspectRatio: "7:5" }), /不支持/);
+  assert.equal(build({ ...options, wavespeedExtra: '{"resolution":"2k"}' }).body.resolution, "2k");
+});
+
+test("model schema controls supported size fields", () => {
+  const detected = props => ({
+    ...landscape, wavespeedModel: "test/draw",
+    wavespeedModelInfo: classifyWaveSpeedModels([model("test/draw", "text-to-image", { prompt: {}, ...props })]).generation.get("test/draw")
+  });
+  assert.deepEqual(build(detected({ width: {}, height: {} })).body, { prompt: "雨后山林", width: 1248, height: 832 });
+  assert.deepEqual(build(detected({ aspect_ratio: {} })).body, { prompt: "雨后山林", aspect_ratio: "3:2" });
+  assert.deepEqual(build(detected({})).body, { prompt: "雨后山林" });
+  assert.throws(() => build(detected({ size: { enum: ["1024*1024"] } })), /不支持此尺寸/);
+});
+
+
+test("Seedream 5.5 supports all documented ratios and billing tiers without pixel parameters", () => {
+  for (const ratio of ["1:1", "1:2", "2:1", "1:3", "3:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9"]) {
+    for (const tier of ["1k", "1.5k", "2k", "3k"]) {
+      assert.deepEqual(build({ ...seedream, wavespeedAspectRatio: ratio, wavespeedResolution: tier }).body,
+        { prompt: "雨后山林", aspect_ratio: ratio, resolution: tier });
+    }
+  }
+  assert.throws(() => build({ ...seedream, wavespeedResolution: "4k" }), /不支持/);
 });

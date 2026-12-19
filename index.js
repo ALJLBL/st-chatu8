@@ -16,7 +16,7 @@
  * 尊重原创，从你我做起。
  * ====================================================
  */
-import { buildWaveSpeedRequest, fetchWaveSpeedModels, modelPath as waveSpeedModelPath, runWaveSpeed, waveSpeedDefaults } from "./wavespeed.js";
+import { buildWaveSpeedRequest, fetchWaveSpeedModels, modelPath as waveSpeedModelPath, runWaveSpeed, waveSpeedDefaults, waveSpeedRatios, waveSpeedResolutions, waveSpeedSizeParams, usePromptDimensions } from "./wavespeed.js";
 import { saveSettingsDebounced as saveSettingsDebounced2 } from "../../../../script.js";
 import { extension_settings } from "../../../extensions.js";
 import { saveSettingsDebounced as saveSettingsDebounced3 } from "../../../../script.js";
@@ -10719,6 +10719,7 @@ var init_genParams = __esm({
       cfgScale: "CFG / \u5F15\u5BFC\u5F3A\u5EA6",
       imageSize: "\u56FE\u7247\u5C3A\u5BF8",
       aspectRatio: "\u5BBD\u9AD8\u6BD4",
+      resolution: "分辨率档位",
       date: "\u751F\u6210\u65F6\u95F4"
     };
     RANDOM_FLAGS = {
@@ -46065,7 +46066,7 @@ function showImageSizePopup(button, inputEl, onConfirm) {
     } else {
       currentWidth = button.dataset.width;
       currentHeight = button.dataset.height;
-      if (!currentWidth || !currentHeight) {
+      if ((!currentWidth || !currentHeight) && (mode !== "wavespeed" || usePromptDimensions(settings3))) {
         const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
         const currentActiveMode = button.dataset.activeMode || "image";
         const tagToMatch = (currentActiveMode === "video" ? button.dataset.video : button.dataset.change) || button.dataset.link || "";
@@ -52278,6 +52279,47 @@ function initWaveSpeedUI(modal) {
   key.on("input", function() {
     waveSpeedKeyStorage().setItem(waveSpeedKeyName, this.value.trim());
   });
+  const ratioSelect = modal.find("#wavespeedAspectRatio");
+  const resolutionSelect = modal.find("#wavespeedResolution");
+  function previewSize() {
+    const settings = extension_settings[extensionName];
+    const hint = modal.find("#wavespeedSizeHint");
+    const enabled = String(settings.wavespeedSendSize) === "true";
+    ratioSelect.prop("disabled", !enabled);
+    resolutionSelect.prop("disabled", !enabled);
+    modal.find("#wavespeedUsePromptSize").prop("disabled", !enabled || ratioSelect.val() !== "auto");
+    if (!enabled) {
+      hint.text("已关闭自动尺寸参数，使用附加参数或模型默认值。");
+      return;
+    }
+    try {
+      const extra = JSON.parse(settings.wavespeedExtra?.trim() || "{}");
+      const params = waveSpeedSizeParams(settings, {}, null, extra);
+      const fields = Object.entries(params).map(([key, value]) => key + "=" + value);
+      hint.text(fields.length ? "默认请求参数：" + fields.join(" · ") +
+        (params.aspect_ratio ? "。实际像素由模型决定。" : "") : "该模型没有可识别的尺寸参数，使用模型默认值。");
+    } catch (error) {
+      hint.text(error.message);
+    }
+  }
+  function refreshRatios() {
+    const settings = extension_settings[extensionName];
+    const value = settings.wavespeedAspectRatio || "auto";
+    ratioSelect.empty().append(new Option("自动（按宽高计算）", "auto"));
+    const ratios = waveSpeedRatios(settings);
+    for (const ratio of ratios) ratioSelect.append(new Option(ratio, ratio));
+    if (value !== "auto" && !ratios.includes(value)) ratioSelect.append(new Option(value + "（不支持）", value));
+    ratioSelect.val(value);
+    const tiers = waveSpeedResolutions(settings);
+    const tier = settings.wavespeedResolution || "default";
+    modal.find("#wavespeedResolutionGroup").toggle(tiers.length > 0);
+    resolutionSelect.empty().append(new Option("模型默认（或附加参数）", "default"));
+    for (const item of tiers) resolutionSelect.append(new Option(item, item));
+    if (tier !== "default" && !tiers.includes(tier)) resolutionSelect.append(new Option(tier + "（不支持）", tier));
+    resolutionSelect.val(tier);
+    previewSize();
+  }
+  modal.on("input change", "#wavespeedWidth, #wavespeedHeight, #wavespeedSendSize, #wavespeedAspectRatio, #wavespeedResolution, #wavespeedExtra", previewSize);
   const status = modal.find("#wavespeedCatalogStatus");
   const proxy = modal.find("#wavespeedProxy");
   let catalog;
@@ -52298,6 +52340,7 @@ function initWaveSpeedUI(modal) {
       settings[name + "Info"] = info;
       saveSettingsDebounced74();
     }
+    if (group === "generation") refreshRatios();
   }
   function renderModels() {
     for (const picker of pickers) {
@@ -52312,7 +52355,7 @@ function initWaveSpeedUI(modal) {
   }
   for (const picker of pickers) {
     const input = modal.find("#" + picker.name);
-    input.on("input change", () => syncPicker(picker));
+    modal.on("input change", "#" + picker.name, () => syncPicker(picker));
     modal.find("#" + picker.name + "Select").on("change", function() {
       if (this.value) input.val(this.value).trigger("change");
       else input.trigger("focus");
@@ -52406,7 +52449,11 @@ async function waveSpeedGenerate(request) {
     controller.signal.throwIfAborted();
     clearTimeout(timeout);
     const change = request.change?.replaceAll("{修图}", "").trim() || prompt;
-    const genParams = buildGenParams(reference ? "WaveSpeed 修图" : "WaveSpeed", { model: input.model, resolvedPrompt: input.body.prompt, size: input.body.size });
+    const genParams = buildGenParams(reference ? "WaveSpeed 修图" : "WaveSpeed", {
+      model: input.model, resolvedPrompt: input.body.prompt,
+      imageSize: input.body.size, aspectRatio: input.body.aspect_ratio,
+      width: input.body.width, height: input.body.height, resolution: input.body.resolution
+    });
     if (settings.cache != "0") {
       await setItemImg(prompt, imageData, { change, format: "image", genParams,
         onTailError: () => toastr.error("WaveSpeed 图片缓存写入失败") });
@@ -56947,7 +56994,9 @@ var init_generation = __esm({
           let finalHeight = button.dataset.height || null;
           let isSizeExplicitlySet = !!button.dataset.width;
           const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
-          if (requestChange) {
+          const imageSettings = extension_settings56[extensionName];
+          const parseSize = imageSettings.mode !== "wavespeed" || (!isSizeExplicitlySet && usePromptDimensions(imageSettings));
+          if (parseSize && requestChange) {
             const changeMatch = requestChange.match(sizeRegex);
             if (changeMatch) {
               if (String(extension_settings56[extensionName].aiAutonomousResolution) !== "false") {
@@ -56957,7 +57006,7 @@ var init_generation = __esm({
               isSizeExplicitlySet = true;
             }
           }
-          const linkMatch = requestPrompt.match(sizeRegex);
+          const linkMatch = parseSize && requestPrompt.match(sizeRegex);
           if (linkMatch) {
             if (!isSizeExplicitlySet) {
               if (String(extension_settings56[extensionName].aiAutonomousResolution) !== "false") {
@@ -120213,7 +120262,8 @@ async function dispatchPregenTask(normPrompt) {
     let finalHeight = null;
     const sizeRegex = /,?\s*(\d{2,4})x(\d{2,4})(?=[;\s]|$)/i;
     const linkMatch = normPrompt.match(sizeRegex);
-    if (linkMatch && String(extension_settings118[extensionName]?.aiAutonomousResolution) !== "false") {
+    const imageSettings = extension_settings118[extensionName];
+    if (linkMatch && (imageSettings?.mode === "wavespeed" ? usePromptDimensions(imageSettings) : String(imageSettings?.aiAutonomousResolution) !== "false")) {
       finalWidth = linkMatch[1];
       finalHeight = linkMatch[2];
     }

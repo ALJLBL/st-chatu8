@@ -47,8 +47,21 @@
     <div class="st-chatu8-settings-section">
         <h3>画面与提示词</h3>
         <div class="st-chatu8-field">
-            <label for="wavespeedSendSize">文生图发送尺寸（size）</label>
+            <label for="wavespeedSendSize">文生图发送尺寸</label>
             <div class="st-chatu8-toggle"><input id="wavespeedSendSize" type="checkbox"><span class="st-chatu8-slider"></span></div>
+        </div>
+        <div class="st-chatu8-field">
+            <label for="wavespeedAspectRatio">画面比例</label>
+            <select id="wavespeedAspectRatio" class="st-chatu8-select">
+                <option value="auto">自动（按宽高计算）</option>
+            </select>
+        </div>
+        <div id="wavespeedResolutionGroup" class="st-chatu8-field-col">
+            <label for="wavespeedResolution">分辨率档位</label>
+            <select id="wavespeedResolution" class="st-chatu8-select">
+                <option value="default">模型默认（或附加参数）</option>
+            </select>
+            <p class="st-chatu8-help-text">档位可能影响费用。Seedream 5.5 默认 1k，修改宽高不会自动升档。</p>
         </div>
         <div class="st-chatu8-field">
             <label for="wavespeedWidth">宽度</label>
@@ -56,6 +69,12 @@
             <label for="wavespeedHeight">高度</label>
             <input type="number" id="wavespeedHeight" min="1" step="1" class="st-chatu8-text-input">
         </div>
+        <p id="wavespeedSizeHint" class="st-chatu8-help-text" role="status"></p>
+        <div class="st-chatu8-field">
+            <label for="wavespeedUsePromptSize">允许提示词覆盖宽高</label>
+            <div class="st-chatu8-toggle"><input id="wavespeedUsePromptSize" type="checkbox"><span class="st-chatu8-slider"></span></div>
+        </div>
+        <p class="st-chatu8-help-text">单张手动尺寸优先。提示词覆盖仅在比例为自动且主要设置已开启「AI自主分辨率」时生效。</p>
         <div class="st-chatu8-field-col">
             <label for="wavespeedPrefix">固定前缀</label>
             <textarea id="wavespeedPrefix" class="st-chatu8-textarea" rows="2" placeholder="可选，添加在画面描述之前"></textarea>
@@ -67,7 +86,7 @@
         <div class="st-chatu8-field-col">
             <label for="wavespeedExtra">文生图附加参数（JSON）</label>
             <textarea id="wavespeedExtra" class="st-chatu8-textarea" rows="3" placeholder='{"seed": 42}'></textarea>
-            <p class="st-chatu8-help-text">仅填写模型支持的字段。使用 aspect_ratio 的模型请关闭发送尺寸，再填写如 {"aspect_ratio":"16:9"}。每次显示第一张结果。</p>
+            <p class="st-chatu8-help-text">仅填写模型支持的字段。如需自行填写尺寸或比例，请先关闭发送尺寸。每次显示第一张结果。</p>
         </div>
     </div>
 </div>
